@@ -1,9 +1,13 @@
-import ReactMarkdown from "react-markdown";
+import type { ComponentProps, ReactNode } from "react";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
+import { MermaidWidget } from "@/components/AgentSidebar/widgets/MermaidWidget";
+import { NodeChipFromLink } from "@/components/AgentSidebar/widgets/NodeChip";
+import { RunChipFromLink } from "@/components/AgentSidebar/widgets/RunChip";
 import { cn } from "@/lib/utils";
 
 /**
@@ -49,15 +53,84 @@ const MARKDOWN_SANITIZE_SCHEMA = {
   },
 };
 
+/** Protocol prefixes that address in-app entities rather than real URLs. */
+function isAgentLink(url: string): boolean {
+  return url.startsWith("run:") || url.startsWith("node:");
+}
+
+/**
+ * Render `node:<id>` / `run:<id>` links as the same mention chips the agent
+ * chat uses, when we have the canvas/org context to resolve them. Falls back to
+ * a normal link otherwise. Mirrors AgentSidebar's RichMessage so view mode and
+ * chat stay visually identical.
+ */
+function MarkdownLink({
+  href,
+  children,
+  canvasId,
+  organizationId,
+}: ComponentProps<"a"> & { canvasId?: string; organizationId?: string }) {
+  const label = typeof children === "string" ? children : undefined;
+
+  const runMatch = href?.match(/^run:([0-9a-f-]{36})(?:~(.+))?/);
+  if (runMatch && canvasId && organizationId) {
+    return (
+      <RunChipFromLink
+        runId={runMatch[1]}
+        rawLabel={label}
+        rawStatus={runMatch[2]}
+        canvasId={canvasId}
+        organizationId={organizationId}
+      />
+    );
+  }
+
+  const nodeMatch = href?.match(/^node:(.+)$/);
+  if (nodeMatch && canvasId && organizationId) {
+    return (
+      <NodeChipFromLink nodeId={nodeMatch[1]} rawLabel={label} canvasId={canvasId} organizationId={organizationId} />
+    );
+  }
+
+  return (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+}
+
+/**
+ * Render a fenced code block. A ```mermaid fence becomes an actual rendered
+ * diagram (via the shared MermaidWidget); every other language stays a normal
+ * `<code>` element so the surrounding `<pre>` styling still applies.
+ */
+function MarkdownCodeBlock({ className, children, ...props }: ComponentProps<"code"> & { children?: ReactNode }) {
+  const match = /language-(\w+)/.exec(className || "");
+  if (match?.[1] === "mermaid") {
+    const code = String(children).replace(/\n$/, "");
+    return <MermaidWidget content={code} />;
+  }
+  return (
+    <code className={className} {...props}>
+      {children}
+    </code>
+  );
+}
+
 interface MarkdownContentProps {
   content: string;
   className?: string;
+  /** Canvas id, enabling node/run mention chips in rendered markdown. */
+  canvasId?: string;
+  /** Organization id, enabling node/run mention chips in rendered markdown. */
+  organizationId?: string;
   "data-testid"?: string;
 }
 
 /**
  * Render a markdown string with the standard GFM + line-break + sanitized-raw
- * HTML pipeline used across the app (console panels, file viewer, etc).
+ * HTML pipeline used across the app (console panels, file viewer, etc), now with
+ * mermaid diagrams and node/run mention chips in view mode (see issue #5368).
  * Returns `null` when the content is empty (or whitespace-only) so the caller
  * can decide whether to show its own empty state.
  *
@@ -65,7 +138,13 @@ interface MarkdownContentProps {
  * so file viewers render exactly what's on disk (e.g. an indented code block
  * at the very start of a file stays an indented code block).
  */
-export function MarkdownContent({ content, className, "data-testid": dataTestId }: MarkdownContentProps) {
+export function MarkdownContent({
+  content,
+  className,
+  canvasId,
+  organizationId,
+  "data-testid": dataTestId,
+}: MarkdownContentProps) {
   const normalized = content.replace(/\r\n/g, "\n");
   if (!normalized.trim()) return null;
   return (
@@ -73,6 +152,18 @@ export function MarkdownContent({ content, className, "data-testid": dataTestId 
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkBreaks]}
         rehypePlugins={[rehypeRaw, [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA]]}
+        urlTransform={(url) => (isAgentLink(url) ? url : defaultUrlTransform(url))}
+        components={{
+          a: ({ children, href }) => (
+            <MarkdownLink href={href} canvasId={canvasId} organizationId={organizationId}>
+              {children}
+            </MarkdownLink>
+          ),
+          code: MarkdownCodeBlock,
+          // Mermaid replaces the whole block; unwrap pre so the diagram isn't
+          // boxed inside code-block chrome. Non-mermaid code keeps its pre.
+          pre: ({ children }) => <>{children}</>,
+        }}
       >
         {normalized}
       </ReactMarkdown>
